@@ -1,0 +1,591 @@
+import numpy as np
+import pandas as pd
+import random
+from datetime import datetime, timedelta
+from pymoo.indicators.hv import HV
+class PortConfig:
+    TOTAL_BERTHS = 10 
+    BERTH_LENGTHS = [350]*10
+    TOTAL_QCS = 15
+    MAX_QC_PER_VESSEL = 3
+    QC_EFFICIENCY = 48
+    perQcPow = 1000 
+    qc_load_factor = 0.5 
+    auv_money = 1 
+    qc_money = 3 
+    co2_emission_factor = 3.15 
+    SAFETY_INTERVAL = 10.0 / 60.0  
+def load_vessel_data(file_path="ship_data(SS).csv"):
+    try:
+        df = pd.read_csv(file_path, encoding='utf-8')
+    except UnicodeDecodeError:
+        df = pd.read_csv(file_path, encoding='gbk')
+    except FileNotFoundError:
+        print(f"-> 错误: 找不到文件 {file_path}。")
+        return []
+    df.columns = df.columns.str.strip()
+    vessels = []
+    id_col = df.columns[0]
+    time_col = [c for c in df.columns if 'time_of_reachport' in c.lower()][0]
+    teu = [c for c in df.columns if 'volume_of_goods' in c.lower()][0]
+    len_col = [c for c in df.columns if 'length_of_ship' in c.lower()][0] 
+    auv1 = [c for c in df.columns if 'auxfuelcons' in c.lower().replace('(kg/kwh)', '') or 'auxfuelcons' in c.lower()][0]
+    auv2 = [c for c in df.columns if 'auxratedpow' in c.lower()][0]
+    auv3 = [c for c in df.columns if 'auxlf' in c.lower()][0]
+    for _, row in df.iterrows():
+        time_val = str(row[time_col]).strip()
+        if ':' in time_val:
+            parts = time_val.split(':')
+            eta_hours = float(parts[0]) + (float(parts[1]) / 60.0)
+        else:
+            eta_hours = float(time_val) * 24.0
+
+        vessels.append({
+            'id': str(row[id_col]),
+            'eta': eta_hours,
+            'workload': float(row[teu]),
+            'len': float(row[len_col]),
+            'auv1': float(row[auv1]),
+            "auv2": float(row[auv2]),
+            "auv3": float(row[auv3]),
+        })
+    return vessels
+
+
+#解码
+def decode_solution(position, vessels):
+    num_vessels = len(vessels)
+
+    berths = (np.abs(np.round(position[0:num_vessels]).astype(int)) % PortConfig.TOTAL_BERTHS) + 1
+    raw_berthing_times = np.clip(position[num_vessels:2 * num_vessels], 0.0, 36.0)
+    assigned_qcs = np.clip(np.round(position[2 * num_vessels:3 * num_vessels]).astype(int), 1, PortConfig.MAX_QC_PER_VESSEL)
+    max_start_idx = PortConfig.TOTAL_QCS - assigned_qcs + 1
+    qc_start_idx = np.clip(np.round(position[3 * num_vessels:4 * num_vessels]).astype(int), 1, max_start_idx)
+
+    handling_times = [vessels[i]['workload'] / (assigned_qcs[i] * PortConfig.QC_EFFICIENCY) for i in range(num_vessels)]
+
+    actual_berthing = np.zeros(num_vessels)
+    departures = np.zeros(num_vessels)
+    
+    sort_idx = np.argsort(raw_berthing_times)
+    berth_last_departure = {b: 0.0 for b in range(1, PortConfig.TOTAL_BERTHS + 1)}
+
+    for i in sort_idx:
+        b = berths[i]
+        t_ready = max(raw_berthing_times[i], vessels[i]['eta'])
+        if berth_last_departure[b] > 0 and t_ready < (berth_last_departure[b] + PortConfig.SAFETY_INTERVAL):
+            t_ready = berth_last_departure[b] + PortConfig.SAFETY_INTERVAL
+
+        actual_berthing[i] = t_ready
+        departures[i] = t_ready + handling_times[i]
+        berth_last_departure[b] = departures[i]
+
+    return berths, actual_berthing, assigned_qcs, qc_start_idx, departures
+def calculate_penalty(num_vessels, berth_id, berthing_times, departures, qc_start_idx, assigned_qcs, total_qc):
+    base_p = 5e4
+    penalty = 0.0
+    berth_id = np.asarray(berth_id)
+    berthing_times = np.asarray(berthing_times, dtype=float)
+    departures = np.asarray(departures, dtype=float)
+    qc_start_idx = np.asarray(qc_start_idx)
+    assigned_qcs = np.asarray(assigned_qcs)
+    qc_end_idx = qc_start_idx + assigned_qcs - 1
+    invalid = (qc_start_idx < 1) | (qc_end_idx > total_qc) | (assigned_qcs < 1)
+    penalty += base_p * 3 * np.count_nonzero(invalid)
+
+    if num_vessels > 1:
+        iu, ju = np.triu_indices(num_vessels, k=1)
+        time_overlap = (np.maximum(berthing_times[iu], berthing_times[ju])
+                         < np.minimum(departures[iu], departures[ju]))
+        overlap_amount = (np.minimum(qc_end_idx[iu], qc_end_idx[ju])
+                           - np.maximum(qc_start_idx[iu], qc_start_idx[ju]) + 1)
+        qc_overlap_mask = time_overlap & (overlap_amount > 0)
+        penalty += base_p * overlap_amount[qc_overlap_mask].sum()
+        cross_penalty = base_p * 4
+        cond1 = (berth_id[iu] < berth_id[ju]) & (qc_end_idx[iu] > qc_start_idx[ju])
+        cond2 = (berth_id[ju] < berth_id[iu]) & (qc_end_idx[ju] > qc_start_idx[iu])
+        penalty += cross_penalty * (np.count_nonzero(cond1) + np.count_nonzero(cond2))
+    return penalty
+
+
+def repair_qc_conflict(position, vessels):
+    num_vessels = len(vessels)
+    berths, raw_berthing, assigned_qcs, qc_starts, _ = decode_solution(position, vessels)
+
+    handling_times = np.array([
+        vessels[i]['workload'] / (assigned_qcs[i] * PortConfig.QC_EFFICIENCY)
+        for i in range(num_vessels)
+    ])
+    berth_order = np.argsort(berths, kind='stable')
+    sorted_original_starts = np.sort(qc_starts)
+    new_qc_starts = np.zeros(num_vessels, dtype=int)
+    for rank, vessel_idx in enumerate(berth_order):
+        candidate = sorted_original_starts[rank]
+        max_allowed = PortConfig.TOTAL_QCS - assigned_qcs[vessel_idx] + 1
+        new_qc_starts[vessel_idx] = min(max(candidate, 1), max_allowed)
+
+    sorted_idx = np.argsort(raw_berthing)
+    # 已分配记录: (靠泊时间, 离泊时间, 泊位号, 岸桥起始, 岸桥结束)
+    allocated_ships = []
+    berth_last_departure = {b: 0.0 for b in range(1, PortConfig.TOTAL_BERTHS + 1)}
+
+    repaired_berthing = np.zeros(num_vessels)
+    repaired_qc_starts = np.zeros(num_vessels, dtype=int)
+
+    MAX_DELAY_ITERS = 50  # 防止无限循环
+
+    for idx in sorted_idx:
+        qc_need = assigned_qcs[idx]
+        ship_eta = vessels[idx]['eta']
+        current_berth = berths[idx]
+        # 考虑泊位安全间隔
+        current_berth_time = max(raw_berthing[idx], ship_eta,
+                                 berth_last_departure[current_berth] + PortConfig.SAFETY_INTERVAL
+                                 if berth_last_departure[current_berth] > 0 else 0.0)
+
+        placed = False
+        for _attempt in range(MAX_DELAY_ITERS):
+            current_depart_time = current_berth_time + handling_times[idx]
+
+            # 确定受空间非交叉约束限制的岸桥可用边界
+            allowed_min_qc = 1
+            allowed_max_qc = PortConfig.TOTAL_QCS
+            conflict_depart_times = []
+
+            for alloc_bt, alloc_dt, alloc_berth, alloc_qs, alloc_qe in allocated_ships:
+                time_overlap = (current_berth_time < alloc_dt) and (alloc_bt < current_depart_time)
+                if time_overlap:
+                    conflict_depart_times.append(alloc_dt)
+                    if current_berth > alloc_berth:
+                        allowed_min_qc = max(allowed_min_qc, alloc_qe + 1)
+                    elif current_berth < alloc_berth:
+                        allowed_max_qc = min(allowed_max_qc, alloc_qs - 1)
+                    else:
+                        # 同泊位时间重叠，必须推迟
+                        allowed_max_qc = -1
+
+            available_capacity = allowed_max_qc - allowed_min_qc + 1
+
+            if available_capacity >= qc_need:
+                preferred_start = new_qc_starts[idx]
+                valid_start = max(allowed_min_qc, min(preferred_start, allowed_max_qc - qc_need + 1))
+
+                repaired_berthing[idx] = current_berth_time
+                repaired_qc_starts[idx] = valid_start
+                allocated_ships.append((current_berth_time, current_depart_time,
+                                        current_berth, valid_start, valid_start + qc_need - 1))
+                berth_last_departure[current_berth] = current_depart_time
+                placed = True
+                break
+            else:
+                if not conflict_depart_times:
+                    # 无时间冲突但空间不够（极端情况），小幅推迟
+                    current_berth_time += PortConfig.SAFETY_INTERVAL
+                else:
+                    earliest_conflict_depart = min(conflict_depart_times)
+                    current_berth_time = earliest_conflict_depart + PortConfig.SAFETY_INTERVAL
+                current_berth_time = max(current_berth_time, ship_eta)
+
+        if not placed:
+            # 达到最大尝试次数，接受当前时间强行放置
+            repaired_berthing[idx] = current_berth_time
+            repaired_qc_starts[idx] = max(1, min(new_qc_starts[idx],
+                                                  PortConfig.TOTAL_QCS - qc_need + 1))
+            dep_time = current_berth_time + handling_times[idx]
+            allocated_ships.append((current_berth_time, dep_time, current_berth,
+                                    repaired_qc_starts[idx],
+                                    repaired_qc_starts[idx] + qc_need - 1))
+            berth_last_departure[current_berth] = dep_time
+
+    repaired_pos = position.copy()
+    repaired_pos[num_vessels: 2 * num_vessels] = repaired_berthing
+    repaired_pos[3 * num_vessels: 4 * num_vessels] = repaired_qc_starts
+
+    departures = repaired_berthing + handling_times
+    new_penalty = calculate_penalty(num_vessels, berths, repaired_berthing, departures,
+                                    repaired_qc_starts, assigned_qcs, PortConfig.TOTAL_QCS)
+
+    return repaired_pos, new_penalty
+
+def calculate_objectives(position, vessels):
+    berths, berthing_times, assigned_qcs, qc_start_idx, departures = decode_solution(position, vessels)
+    num_vessels = len(vessels)
+    penalty = calculate_penalty(num_vessels, berths, berthing_times, departures, qc_start_idx, assigned_qcs, PortConfig.TOTAL_QCS)
+    f1_emission, f2_money = 0, 0
+    for i in range(num_vessels):
+        wait_time = berthing_times[i] - vessels[i]['eta']
+        handling_time = departures[i] - berthing_times[i]
+        f1_emission += (wait_time * PortConfig.co2_emission_factor * vessels[i]['auv1'] * vessels[i]['auv2'] * vessels[i]['auv3'] + 
+                        handling_time * assigned_qcs[i] * PortConfig.perQcPow * PortConfig.qc_load_factor)
+        f2_money += (wait_time * assigned_qcs[i] * PortConfig.qc_money + wait_time * PortConfig.auv_money * vessels[i]['workload'])
+    f3_stay_time = sum([departures[i] - vessels[i]['eta'] for i in range(num_vessels)])
+    return np.array([
+        f1_emission + penalty * 10, 
+        f3_stay_time + penalty * 10, 
+        f2_money + penalty * 10
+    ]), penalty
+def dominates(obj1, obj2):
+    return np.all(obj1 <= obj2) and np.any(obj1 < obj2)
+def fast_non_dominated_sort_cdp(objs, penalties):
+    pop_size = objs.shape[0]
+    S = [[] for _ in range(pop_size)]
+    n = np.zeros(pop_size, dtype=int)
+    fronts = [[]]
+    
+    def dominates(p, q):
+        # 规则 1: p 可行, q 不可行
+        if penalties[p] == 0 and penalties[q] > 0:
+            return True
+        # 规则 2: p 和 q 都不可行, p 的约束违反度更小
+        elif penalties[p] > 0 and penalties[q] > 0 and penalties[p] < penalties[q]:
+            return True
+        # 规则 3: p 和 q 都可行, 退化为标准的帕累托支配 (假设所有目标都是最小化)
+        elif penalties[p] == 0 and penalties[q] == 0:
+            return np.all(objs[p] <= objs[q]) and np.any(objs[p] < objs[q])
+        return False
+
+    # 计算支配关系
+    for p in range(pop_size):
+        for q in range(pop_size):
+            if p == q:
+                continue
+            if dominates(p, q):
+                S[p].append(q)
+            elif dominates(q, p):
+                n[p] += 1
+        if n[p] == 0:
+            fronts[0].append(p)
+            
+    # 生成后续前沿
+    i = 0
+    while len(fronts[i]) > 0:
+        next_front = []
+        for p in fronts[i]:
+            for q in S[p]:
+                n[q] -= 1  # 移除 p 的支配影响
+                if n[q] == 0:
+                    next_front.append(q)
+        if len(next_front) == 0:
+            break
+            
+        fronts.append(next_front)
+        i += 1
+        
+    return fronts
+
+
+
+def crowding_distance(objs, front):
+    l = len(front)
+    distances = np.zeros(l)
+    if l <= 2:
+        return np.full(l, np.inf)
+        
+    num_objs = objs.shape[1]
+    front_objs = objs[front]
+    
+    # 对每个目标做min-max归一化，消除量级差异
+    obj_min = np.min(front_objs, axis=0)
+    obj_max = np.max(front_objs, axis=0)
+    obj_range = obj_max - obj_min
+    obj_range[obj_range == 0] = 1e-9  
+    
+    norm_objs = (front_objs - obj_min) / obj_range
+    
+    for m in range(num_objs):
+        sorted_indices = np.argsort(norm_objs[:, m])
+        distances[sorted_indices[0]] = np.inf
+        distances[sorted_indices[-1]] = np.inf
+        
+        for i in range(1, l - 1):
+            distances[sorted_indices[i]] += (
+                norm_objs[sorted_indices[i + 1], m] 
+                - norm_objs[sorted_indices[i - 1], m]
+            )
+    return distances
+
+def compute_metrics(objs):
+    mu = np.mean(objs, axis=0)
+    std = np.std(objs, axis=0)
+    cv = np.mean(std / (mu + 1e-9)) 
+    if len(objs) > 1:
+        d_matrix = np.sum(np.abs(objs[:, np.newaxis, :] - objs[np.newaxis, :, :]), axis=-1)
+        np.fill_diagonal(d_matrix, np.inf)
+        d_min = np.min(d_matrix, axis=1)
+        d_mean = np.mean(d_min)
+        sp = np.sqrt(np.mean((d_min - d_mean)**2))
+    else:
+        sp = 0.0
+    return cv, sp
+
+
+def nsga2_solver(vessels, max_iter=200, pop_size=100):
+    
+    num_vessels = len(vessels)
+    dim = 4 * num_vessels  # 增加了一维岸桥起始索引
+    etas = np.array([v['eta'] for v in vessels])
+    
+    # 1. 初始化种群
+    # 岸桥起始编号按泊位顺序均匀铺开，从源头减少空间交叉冲突，加快收敛到可行解
+    pop = np.zeros((pop_size, dim))
+    for i in range(pop_size):
+        berth_assignment = np.random.uniform(1, PortConfig.TOTAL_BERTHS, num_vessels)
+        pop[i, 0:num_vessels] = berth_assignment
+        pop[i, num_vessels:2 * num_vessels] = etas + np.random.uniform(0, 2.0, num_vessels)
+        pop[i, 2 * num_vessels:3 * num_vessels] = np.random.uniform(1, PortConfig.MAX_QC_PER_VESSEL, num_vessels)
+
+        berth_order = np.argsort(berth_assignment, kind='stable')
+        qc_starts_by_rank = np.linspace(1, PortConfig.TOTAL_QCS, num_vessels)
+        qc_starts = np.zeros(num_vessels)
+        qc_starts[berth_order] = qc_starts_by_rank
+        pop[i, 3 * num_vessels:4 * num_vessels] = qc_starts
+
+    eval_results = [calculate_objectives(p, vessels) for p in pop]
+    objs = np.array([res[0] for res in eval_results])
+    penalties = np.array([res[1] for res in eval_results])
+
+    # 初始种群整体修复一次，让算法从可行/接近可行的解开始迭代，而不是从头进化出来
+    for i in range(pop_size):
+        if penalties[i] > 0:
+            repaired_pos, new_penalty = repair_qc_conflict(pop[i], vessels)
+            new_objs, _ = calculate_objectives(repaired_pos, vessels)
+            pop[i] = repaired_pos
+            objs[i] = new_objs
+            penalties[i] = new_penalty
+
+    for gen in range(max_iter):
+        fronts = fast_non_dominated_sort_cdp(objs, penalties)
+        ranks = np.zeros(pop_size, dtype=int)
+        crowding = np.zeros(pop_size)
+        for r, f in enumerate(fronts):
+            for idx in f: ranks[idx] = r
+            dists = crowding_distance(objs, f)
+            for i, idx in enumerate(f): crowding[idx] = dists[i]
+                
+        def tournament_selection():
+            idx1, idx2 = np.random.choice(pop_size, 2, replace=False)
+            if ranks[idx1] != ranks[idx2]: return idx1 if ranks[idx1] < ranks[idx2] else idx2
+            return idx1 if crowding[idx1] >= crowding[idx2] else idx2
+
+        # 2. 生成子代
+        offspring = np.zeros_like(pop)
+        for i in range(0, pop_size, 2):
+            p1_idx, p2_idx = tournament_selection(), tournament_selection()
+            p1, p2 = pop[p1_idx], pop[p2_idx]
+            
+            c1, c2 = p1.copy(), p2.copy()
+            if np.random.rand() < 0.7:  
+                alpha = np.random.rand(dim)
+                c1 = alpha * p1 + (1 - alpha) * p2
+                c2 = alpha * p2 + (1 - alpha) * p1
+                
+            for c in [c1, c2]:
+                for j in range(dim):
+                    if np.random.rand() < 1.0 / dim: 
+                        if j < num_vessels:
+                            c[j] = np.random.uniform(1, PortConfig.TOTAL_BERTHS) if np.random.rand() < 0.3 else c[j] + np.random.normal(0, 5.0)
+                        else:
+                            c[j] += np.random.normal(0, 2.0)
+            offspring[i] = c1
+            if i + 1 < pop_size: offspring[i + 1] = c2
+                
+        off_eval_results = [calculate_objectives(p, vessels) for p in offspring]
+        offspring_objs = np.array([res[0] for res in off_eval_results])
+        offspring_penalties = np.array([res[1] for res in off_eval_results])
+        
+        # 3. 精英保留机制
+        combined_pop = np.vstack((pop, offspring))
+        combined_objs = np.vstack((objs, offspring_objs))
+        combined_penalties = np.concatenate((penalties, offspring_penalties))
+
+       
+       
+        # 修正1：必须对 combined_objs 和 combined_penalties 排序
+        temp_fronts = fast_non_dominated_sort_cdp(combined_objs, combined_penalties) 
+        temp_ranks = np.zeros(len(combined_objs), dtype=int)
+        
+        # 修正2：遍历 temp_fronts 而不是 temp_ranks
+        for rank, front in enumerate(temp_fronts): 
+            for idx in front:
+                temp_ranks[idx] = rank
+
+        # 筛选所有不可行解（惩罚值大于0）
+        infeasible_indices = np.where(combined_penalties > 0)[0]
+        feasible_count_before = np.sum(combined_penalties == 0)
+        
+        if len(infeasible_indices) > 0:
+            # 按非支配层级排序，修复前排的高潜力不可行解（惩罚计算已向量化，可承受更大修复量）
+            infeasible_sorted = sorted(infeasible_indices, key=lambda x: temp_ranks[x])
+            repair_indices = infeasible_sorted[:min(30, len(infeasible_sorted))]
+
+            for idx in repair_indices:
+                original_pos = combined_pop[idx]
+                repaired_pos, new_penalty = repair_qc_conflict(original_pos, vessels)
+                new_objs, _ = calculate_objectives(repaired_pos, vessels)
+                combined_pop[idx] = repaired_pos
+                combined_objs[idx] = new_objs
+                combined_penalties[idx] = new_penalty
+        # ===================================================================
+        
+        # 修复完成后，重新执行非支配排序与精英选择
+        combined_fronts = fast_non_dominated_sort_cdp(combined_objs, combined_penalties)
+        next_pop, next_objs, next_penalties = [], [], []
+        
+        for front in combined_fronts:
+            if len(next_pop) + len(front) <= pop_size:
+                for idx in front:
+                    next_pop.append(combined_pop[idx])
+                    next_objs.append(combined_objs[idx])
+                    next_penalties.append(combined_penalties[idx])
+            else:
+                dists = crowding_distance(combined_objs, front)
+                sorted_idx = np.argsort(dists)[::-1]  
+                needed = pop_size - len(next_pop)
+                for i in range(needed):
+                    idx = front[sorted_idx[i]]
+                    next_pop.append(combined_pop[idx])
+                    next_objs.append(combined_objs[idx])
+                    next_penalties.append(combined_penalties[idx])
+                break
+        feasible_count_after = np.sum(combined_penalties == 0)
+        if (gen + 1) % 1 == 0:
+                print(f"修复：第 {gen+1} 代 | 修复前可行解数目: {feasible_count_before} -> 修复后可行解数目: {feasible_count_after}")
+
+        pop = np.array(next_pop)
+        objs = np.array(next_objs)
+        penalties = np.array(next_penalties)
+
+        if (gen + 1) % 5 == 0:
+            print(f"\n[{'-'*15} 第 {gen+1} 代 算法执行报告 {'-'*15}]")
+            current_fronts = fast_non_dominated_sort_cdp(objs, penalties)
+            pareto_gen_idx = current_fronts[0]
+            
+            # 计算并打印算法评价指标
+            cv_score, sp_score = compute_metrics(objs[pareto_gen_idx])
+            print(f"种群多样性 CV={cv_score:.4f} | pareto前沿分布均匀度 SP={sp_score:.4f}")
+            print(f"本代非支配解总数: {len(pareto_gen_idx)}")
+            feasible_indices = [idx for idx in pareto_gen_idx if penalties[idx] == 0]
+            display_count =  len(feasible_indices)
+            if display_count > 0:
+                sorted_feasible = sorted(feasible_indices, key=lambda x: objs[x][0])
+                unique_solutions = []
+                seen_obj_set = set()
+                for idx in sorted_feasible:
+                    
+                    obj_key = (
+                        round(objs[idx][0], 0),   
+                        round(objs[idx][1], 1),   
+                        round(objs[idx][2], 0)    
+                    )
+                    if obj_key not in seen_obj_set:
+                        seen_obj_set.add(obj_key)
+                        unique_solutions.append(idx)
+                    if len(unique_solutions) >= display_count:
+                        break
+                print(f"可行solution：{display_count},去重后共 {len(unique_solutions)} 个最优可行调度方案:")
+                for i, idx in enumerate(unique_solutions):
+                    f1, f2, f3 = objs[idx]
+                    sol = pop[idx]
+                    print(f"  方案 {i+1} -> 碳排:{f1:.0f} | 驻港时间:{f2:.1f} | 成本:{f3:.0f}")
+                pareto_objs = objs[unique_solutions]
+                                    
+                if len(pareto_objs) > 0:
+                                        # 如果列表第一个元素是 None，则进行初始化
+                    if ref_point[0] is None:
+                        ref_point[0] = np.max(pareto_objs, axis=0) * 1.1
+                
+                    hv_calc = HV(ref_point=ref_point[0])
+                    hv_value = hv_calc.do(pareto_objs)/(10**10)
+                                        
+                    ref_display = ref_point[0].astype(int)
+                    print(f"超体积 HV = {hv_value:.2f} (固定参考点: {ref_display})")
+        
+
+  
+
+            
+
+    final_fronts = fast_non_dominated_sort_cdp(objs, penalties)
+    pareto_indices = final_fronts[0]
+    return objs[pareto_indices], pop[pareto_indices], penalties[pareto_indices]
+
+
+# =============================================================================
+# 6. 主程序
+# =============================================================================
+if __name__ == "__main__":
+    now = datetime.now()
+    tomorrow = now + timedelta(days=1)
+    start_time = datetime(tomorrow.year, tomorrow.month, tomorrow.day, 0, 0, 0)
+    ref_point=[None]
+
+   
+    csv_file = "D:\海本\大创比赛1\源程序相关文件--技术文档\ship_data(S1).csv"
+    vessels_data = load_vessel_data(csv_file)
+    num_ships = len(vessels_data)
+
+    if num_ships > 0:
+        print(f"\n开始对 {num_ships} 条船进行寻优计算 ...")
+        pareto_objs, pareto_positions, pareto_penalties = nsga2_solver(vessels_data, max_iter=300, pop_size=100)
+        
+        # 筛选最终的可行解供用户决策
+        feasible_mask = pareto_penalties == 0
+        if np.any(feasible_mask):
+            objs_matrix = pareto_objs[feasible_mask]
+            pos_matrix = pareto_positions[feasible_mask]
+           
+        else:
+            print("\n达到最大迭代次数，未能收敛至完全可行解。返回全量Pareto前沿作参考。")
+            objs_matrix = pareto_objs
+            pos_matrix = pareto_positions
+
+        f_min = objs_matrix.min(axis=0)
+        f_max = objs_matrix.max(axis=0)
+        norm_objs = (objs_matrix - f_min) / (f_max - f_min + 1e-6)
+
+        print("\n" + "="*50)
+        print("请输入 3 个目标函数的偏好权重")
+        try:
+            w_co2 = input("1. 碳排放权重 [默认0.4]: ").strip()
+            w_time = input("2. 在港时间权重 [默认0.3]: ").strip()
+            w_cost = input("3. 运营成本权重 [默认0.3]: ").strip()
+            
+            w_co2 = float(w_co2) if w_co2 else 0.4
+            w_time = float(w_time) if w_time else 0.3
+            w_cost = float(w_cost) if w_cost else 0.3
+        except ValueError:
+            print("-> 输入包含非数字，自动使用默认权重: 0.4, 0.3, 0.3")
+            w_co2, w_time, w_cost = 0.4, 0.3, 0.3
+
+        total_w = w_co2 + w_time + w_cost
+        preference_vector = np.array([w_co2/total_w, w_time/total_w, w_cost/total_w])
+        
+        scores = np.sqrt(np.sum((norm_objs / preference_vector) ** 2, axis=1))
+        best_idx = np.argmin(scores)
+
+        best_obj = objs_matrix[best_idx]
+        best_pos = pos_matrix[best_idx]
+
+        berths, berthing_times, assigned_qcs, qc_starts, departures = decode_solution(best_pos, vessels_data)
+
+        print("\n寻优计算完成，最终决策排样方案")
+        print(f"起始调度时间: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"最优目标值 -> 预估总碳排放量: {best_obj[0]:.2f}, 船舶总在港时间: {best_obj[1]:.2f}, 运营成本: {best_obj[2]:.2f}")
+        print("-" * 90)
+        print(f"{'船名(ID)':<12} {'ETA(时)':<10} {'泊位':<6} {'靠泊时间':<10} {'岸桥数量':<10} {'岸桥作业区间':<15} {'离泊时间':<10}")
+        print("-" * 90)
+
+        for i in range(num_ships):
+            v_id = vessels_data[i]['id']
+            eta = round(float(vessels_data[i]['eta']), 2)
+            b = int(berths[i])
+            bt = round(float(berthing_times[i]), 2)
+            qc = int(assigned_qcs[i])
+            start_qc = int(qc_starts[i])
+            end_qc = start_qc + qc - 1
+            dep = round(float(departures[i]), 2)
+            
+            qc_interval = f"QC_{start_qc} ~ QC_{end_qc}"
+            
+            print(f"{v_id:<12} {eta:<10.2f} {b:<6} {bt:<10.2f} {qc:<10} {qc_interval:<15} {dep:<10.2f}")
+        print("-" * 90)
